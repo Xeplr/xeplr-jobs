@@ -6,10 +6,10 @@ engine's host for schedules); also runs standalone (`bin/server.js`). It is NOT 
 it knows nothing about steps; it only reports each finished run (`onFinish` / callbackUrl).
 
 ## Where things are
-- `index.js` — public API: `init()`, `start()`, `router()`, `startScheduler()`/`stopScheduler()`, `trigger()`, `keepSchedule()`, `boundModels`, `registerDefaultActions()` (deny list `NEVER_OFFER`: spawnProgram, dbMove), `requiredEnv` (`DB_JOBS`), re-exports `registerAction`/`runAction`
+- `index.js` — public API: `init()`, `start()`, `router()`, `startScheduler()`/`stopScheduler()`, `trigger()`, `keepSchedule()`, `boundModels`, `registerDefaultActions()` (deny list `NEVER_OFFER`: spawnProgram, dbMove), `stop(occurrenceId)` (this process only), `requiredEnv` (`DB_JOBS`), re-exports `registerAction`/`runAction`
 - `lib/db.js` — `connectJobsDb()` (secondary connection, `bind:false`, creates the DB if missing, refuses without `DB_JOBS`), `conn()`, `boundModels()`
 - `lib/scheduler.js` — `startScheduler()` (the one `setInterval` tick, default 5 s), `reapTimedOut()` (stuck `running` → `timedOut`, `onTimeout`), `registerShutdownHandlers()` (SIGTERM closes in-flight)
-- `lib/execute.js` — `executeJob()` → `executeJobScoped()` (lock, occurrence, retries, release + next `nextRunAt`), `mergeInputs()`, `buildWindow()`, `resolveInputs()` (`*ConnectionInfoId` → credentials via host `resolveConnection`), `buildActionCall()` (`system.dueAt`, `onProgress`), `shutdownInFlight()`
+- `lib/execute.js` — `executeJob()` → `executeJobScoped()` (lock, occurrence, retries, release + next `nextRunAt`), `mergeInputs()`, `buildWindow()`, `resolveInputs()` (`*ConnectionInfoId` → credentials via host `resolveConnection`), `buildActionCall()` (`system.dueAt`, `onProgress`, `signal`), `stopRun(id, why)` (aborts a run's AbortController: `timedOut` | `stopped` | `shutdown`), `shutdownInFlight()` (aborts first)
 - `lib/trigger.js` — `triggerJob()`, `allowedInputsFor()`, `refusedInputs()` — the one rule for what a trigger may override (`window` + job's `acceptsInputs`)
 - `lib/keep.js` — `keepSchedule(id, spec, {system})`: create/update/remove a job another product owns; keeps pause and a due `nextRunAt`; system jobs stored with mtIds `'*'`
 - `lib/cron.js` — `computeNextRun(cron, from, timezone)`, `isValidCron()` (cron-parser, `tz` = job's `timezone`, server zone when blank)
@@ -43,6 +43,7 @@ it knows nothing about steps; it only reports each finished run (`onFinish` / ca
 ## Rules and traps
 - Always use `boundModels()` (after `await init()`), never `models` — the raw classes have no knex; jobs never binds Objection globally (`lib/db.js`).
 - Picker and reaper are unscoped (a timer has no tenant; scoped query = `where 1 = 0`); each job runs inside its own tenant context. A worker process must pass `mts` to `init()` or every tenant's jobs are shared — `warnIfUnscoped()` logs it.
+- Every run has an AbortController in `_state.inFlight`; `system.signal` is aborted at the time limit (job `timeoutMinutes` → `init`/`startScheduler` `timeoutMinutes` → 30, a `.unref()`ed timer), by the reaper, by `stop()` and at shutdown. A run whose signal aborted is not retried and ends `timedOut`/`interrupted`. `stop()` reaches only runs in THIS process — no route yet; a Stop across processes needs a shared run registry.
 - `resolveConnection` is set in `init()`, not `startScheduler()`, because manual runs happen in processes with no scheduler.
 - `init({migrate:true})` only in the process that serves the API; a second scheduler process must not race it.
 - A refusal ("target busy") and a failure are reported through `reportFinished()` exactly like success — a waiting workflow step depends on it.
@@ -52,4 +53,4 @@ it knows nothing about steps; it only reports each finished run (`onFinish` / ca
 
 ## Test
 - `npm test` (`node --test test/*.test.js`). `test/triggerInputs.test.js` runs without a DB.
-- `JOBS_TEST_PG='{"host":"localhost","port":5432,"user":"vikasbhandari","password":""}' npm test` — `test/keepSchedule.test.js` (keepSchedule, system jobs, timezone, `migrate:true`) and `test/chains.test.js` (onFinish envelope, trigger input rule, callbackUrl) create and drop scratch databases; skipped without `JOBS_TEST_PG`.
+- `JOBS_TEST_PG='{"host":"localhost","port":5432,"user":"vikasbhandari","password":""}' npm test` — `test/keepSchedule.test.js` (keepSchedule, system jobs, timezone, `migrate:true`) `test/chains.test.js` (onFinish envelope, trigger input rule, callbackUrl) and `test/stop.test.js` (pg_sleep action: gone from `pg_stat_activity` after time limit / `stop()` / shutdown) create and drop scratch databases; skipped without `JOBS_TEST_PG`.
