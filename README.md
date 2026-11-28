@@ -67,6 +67,7 @@ AUTH_URL=http://localhost:19141 npx xeplr-jobs-server
 | `router(options?)` | Express router with the [routes](#routes). `options.auth`: one middleware, or `{ list, getById, save, delete }`. |
 | `keepSchedule(id, spec, options?)` | Keep a schedule **another product owns** as an ordinary job — see [Schedules other products own](#schedules-other-products-own). `spec`: `{ name, description?, actionName, inputs?, cron, timezone? }`, or `null` to remove it. `options.system: true` for a [system job](#system-jobs). Resolves to the job (or `null`). |
 | `trigger(jobId, { inputs?, callbackUrl?, chain? }, options?)` | Start one run in-process, under the same input rule as `POST /jobs/:id/trigger`. Resolves at once to `{ occurrenceId, jobId, status: 'running' }`; throws with `err.code` `NOT_FOUND`, `BUSY` or `INPUTS_REFUSED`. Call it inside the job's tenant context. `options`: `overridableInputs`, `triggerType`. |
+| `stop(occurrenceId)` | Stop a run **this process** is working on: aborts its `system.signal`, so the action's query is cancelled in the database, and the occurrence ends `interrupted` (`error.name: 'Stopped'`, no retry). Returns `false` when the run is not in this process (finished, or another process runs it). |
 | `startScheduler(config?)` | Start the picker/reaper loop. Warns if tenancy is not registered. Returns `{ stop }`. Throws if already started. |
 | `stopScheduler()` | Stop the loop and remove its SIGTERM/SIGINT handlers. |
 | `start(config?)` | `init()`, then an Express server from `@xeplr/base-apis` with `router()` at `/`, then `startScheduler()` unless `startScheduler: false`. Resolves to the app. |
@@ -90,6 +91,7 @@ AUTH_URL=http://localhost:19141 npx xeplr-jobs-server
 | `mts` | Passed to `registerMTs()` from `@xeplr/db`. |
 | `resolveConnection` | `async (id, { field, inputs }) => login` or `{ dbType, connection }`. See [saved connections](#saved-connections-never-credentials-in-a-job). |
 | `maxConcurrent` | Executor concurrency cap. Default 20. |
+| `timeoutMinutes` | A run's time limit when the job sets none (minutes, default 30). The run's `system.signal` is aborted at it. `startScheduler`'s `timeoutMinutes` sets the same value. |
 | `logger` | Object with `info`, `important`, `error`, `critical`. Default: `@xeplr/logs` `createLogger('jobs')`, else console. |
 | `defaultActions` | `false` to skip `registerDefaultActions()`. |
 | `migrate` | `true`: bring the jobs tables up to date before connecting (the same migrations as `xeplr-jobs-migrate up`, plus `XEPLR_JOBS_MIGRATIONS`). **Off by default** — pass it in the one process that serves the API, not in a second scheduler process, so two processes never run one migration ledger at a deploy. `migrations` overrides `XEPLR_JOBS_MIGRATIONS`. |
@@ -138,8 +140,8 @@ A job is picked when `status = 'ready' AND running = false AND schedule IS NOT N
 | `success` | executor | The action returned. `output` holds its return value. |
 | `failed` | executor | The action (or the framework before it) reported an error. `error` holds `{ name, message, stack? }`. |
 | `skipped` | executor | A manual trigger found the job locked (`error.message = 'target busy'`). Cron ticks that lose the lock record nothing. |
-| `timedOut` | reaper | Still `running` past the tolerance — the worker never reported. If it later finishes, `lateFinish` records `{ status, durationMs, ranForMinutes, finishedAt, note }` and the status stays `timedOut`. |
-| `interrupted` | shutdown handler | The process received SIGTERM/SIGINT while the run was in flight. |
+| `timedOut` | executor / reaper | Executor: the run passed its time limit, its signal was aborted and the action stopped (`error.name: 'TimedOut'`). Reaper: still `running` past the tolerance — the worker never reported. If it later finishes, `lateFinish` records `{ status, durationMs, ranForMinutes, finishedAt, note }` and the status stays `timedOut`. |
+| `interrupted` | shutdown handler / `stop()` | The process received SIGTERM/SIGINT while the run was in flight, or someone called `stop(occurrenceId)` (`error.name: 'Stopped'`). Either way the run's signal is aborted first, so its query does not keep running in the database. |
 
 Also on each occurrence: `input` (the merged, **unresolved** inputs the run used), `retryCount`, `triggeredBy` (`{ type: 'cron' | 'manual' | … }`), `durationMs`, `startedAt`, `endedAt`, `callbackUrl`, `chain` (what the trigger handed in to travel with the run, returned untouched when it ends).
 
@@ -164,11 +166,13 @@ A job whose inputs bind the window this way is not also handed it as its action'
 ```js
 execute({
   input,        // job.inputs, + the computed window, + the trigger's overrides, with *ConnectionInfoId resolved
-  system: { jobId, occurrenceId, startedAt, triggeredBy: { type }, dueAt, onProgress }   // same object on every retry
+  system: { jobId, occurrenceId, startedAt, triggeredBy: { type }, dueAt, onProgress, signal }   // same object on every retry
 })
 ```
 
 `system.dueAt` is the slot a **cron** run was picked for (its `nextRunAt`), as an ISO instant — not `startedAt`. A run picked a few seconds late, or after the process was down, is still the 09:00 run, so an action that works out "the month before" from it gets the same answer either way. `null` for a run started by hand or by a trigger.
+
+`system.signal` is an `AbortSignal`, one per run, aborted when the run passes its time limit (job `timeoutMinutes`, else the host's, else 30), when the reaper writes it off, on `stop(occurrenceId)` and at shutdown. **Pass it to the driver** (`@xeplr/actions` actions do: `src.fetchStream({ signal })`) so the cancel reaches the database — workspace rule "No query runs that nobody needs". A stopped run is never retried, and its status says why it ended (`timedOut` / `interrupted`), not the driver's cancel error.
 
 `system.onProgress({ rowsRead, batches })` writes the occurrence's `progress`, at most once every 2 seconds, only while it is `running`.
 
@@ -371,7 +375,7 @@ npm test
 JOBS_TEST_PG='{"host":"localhost","port":5432,"user":"postgres","password":"…"}' npm test
 ```
 
-`test/triggerInputs.test.js` checks the input rule through the router. `test/keepSchedule.test.js` (real Postgres, two tenancy levels) checks keepSchedule — company, pause kept, due run kept, removal, another company's id refused — a system job (every company's, run by the scheduler with its `dueAt`, refused by every change route, Run now allowed), the time zone, a screen save moving `nextRunAt`, and `init({ migrate: true })`. `test/chains.test.js` runs on a real Postgres (a scratch database, created and dropped) and is skipped without `JOBS_TEST_PG`: every way a run ends reaches `onFinish` with its window and chain, cron runs included; a trigger fills only `window` and accepted inputs; a job cannot accept a connection; a callback URL receives the same envelope.
+`test/triggerInputs.test.js` checks the input rule through the router. `test/keepSchedule.test.js` (real Postgres, two tenancy levels) checks keepSchedule — company, pause kept, due run kept, removal, another company's id refused — a system job (every company's, run by the scheduler with its `dueAt`, refused by every change route, Run now allowed), the time zone, a screen save moving `nextRunAt`, and `init({ migrate: true })`. `test/chains.test.js` runs on a real Postgres (a scratch database, created and dropped) and is skipped without `JOBS_TEST_PG`: every way a run ends reaches `onFinish` with its window and chain, cron runs included; a trigger fills only `window` and accepted inputs; a job cannot accept a connection; a callback URL receives the same envelope. `test/stop.test.js` (real Postgres, skipped without `JOBS_TEST_PG`): a job sleeping in Postgres is gone from `pg_stat_activity` after its time limit (`timedOut`), after `stop()` (`interrupted`, not retried) and after `shutdownInFlight()`.
 
 ## License
 

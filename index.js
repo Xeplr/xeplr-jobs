@@ -3,7 +3,8 @@ const jobsDb = require('./lib/db');
 const createApp = require('@xeplr/base-apis/express');
 const createJobRouter = require('./lib/jobRouter');
 const scheduler = require('./lib/scheduler');
-const { initExecutorState } = require('./lib/execute');
+const executor = require('./lib/execute');
+const { initExecutorState } = executor;
 const { setOnFinish } = require('./lib/notify');
 const triggerLib = require('./lib/trigger');
 const models = require('./models');
@@ -114,7 +115,10 @@ async function init(config) {
   initExecutorState({
     logger: config.logger,
     maxConcurrent: config.maxConcurrent,
-    resolveConnection: config.resolveConnection
+    resolveConnection: config.resolveConnection,
+    // A run's time limit when the job sets none (minutes; 30 if neither).
+    // The run's signal is aborted at it — see lib/execute.js stopRun.
+    timeoutMinutes: config.timeoutMinutes
   });
 
   if (config.defaultActions !== false) registerDefaultActions(config.logger);
@@ -333,6 +337,10 @@ module.exports = {
   router,
   trigger,
   keepSchedule,
+  // Stop a run this process is working on: aborts its signal, so the action's
+  // query is cancelled in the database; the occurrence ends 'interrupted'.
+  // false when the run is not in this process.
+  stop: function(occurrenceId) { return executor.stopRun(occurrenceId, 'stopped'); },
   // What every run receives — its window's start and end — and the binding
   // that fills `{window.from}` / `{window.to}` in a job's inputs.
   runContract: require('./lib/runContract'),
