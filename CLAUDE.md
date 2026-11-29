@@ -47,10 +47,11 @@ it knows nothing about steps; it only reports each finished run (`onFinish` / ca
 - `resolveConnection` is set in `init()`, not `startScheduler()`, because manual runs happen in processes with no scheduler.
 - `init({migrate:true})` only in the process that serves the API; a second scheduler process must not race it.
 - A refusal ("target busy") and a failure are reported through `reportFinished()` exactly like success — a waiting workflow step depends on it.
+- `models/Job.js $beforeInsert(queryContext)`: a request save (`queryContext.user`) stamps `recordCreatedBy` = that user, overriding the body — hosts run a job AS its maker. Patches never change it (`@xeplr/db` `NEVER_PATCHED`). Pass hook args to `super` (keeps db's `unscopedQuery()` escape for system jobs).
 - System jobs: `refuseSystem()` blocks save/delete/pause/resume; Run now is allowed.
 - `nextRunAt` is recomputed on every save/run; never store a start date in it (that is `startAt`).
 - Workspace rules: no DB-name default (`DB_JOBS` required); every route gets its `migrations-auth` row; README per change (see /CLAUDE.md of the workspace).
 
 ## Test
 - `npm test` (`node --test test/*.test.js`). `test/triggerInputs.test.js` runs without a DB.
-- `JOBS_TEST_PG='{"host":"localhost","port":5432,"user":"vikasbhandari","password":""}' npm test` — `test/keepSchedule.test.js` (keepSchedule, system jobs, timezone, `migrate:true`) `test/chains.test.js` (onFinish envelope, trigger input rule, callbackUrl) and `test/stop.test.js` (pg_sleep action: gone from `pg_stat_activity` after time limit / `stop()` / shutdown) create and drop scratch databases; skipped without `JOBS_TEST_PG`.
+- `JOBS_TEST_PG='{"host":"localhost","port":5432,"user":"vikasbhandari","password":""}' npm test` — `test/keepSchedule.test.js` (keepSchedule, system jobs, timezone, `migrate:true`) `test/chains.test.js` (onFinish envelope, trigger input rule, callbackUrl) and `test/jobMaker.test.js` (body maker/company ignored on save + patch) and `test/stop.test.js` (pg_sleep action: gone from `pg_stat_activity` after time limit / `stop()` / shutdown) create and drop scratch databases; skipped without `JOBS_TEST_PG`.
