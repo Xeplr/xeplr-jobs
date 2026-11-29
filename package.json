@@ -39,8 +39,8 @@
   },
   "dependencies": {
     "@xeplr/actions": "^2.0.0",
-    "@xeplr/base-apis": "^2.0.0",
-    "@xeplr/db": "^1.0.0",
+    "@xeplr/base-apis": "^3.2.0",
+    "@xeplr/db": "^1.2.0",
     "@xeplr/schema-handler": "^1.0.0",
     "@xeplr/utils": "^1.0.0",
     "cron-parser": "^4.9.0"

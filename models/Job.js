@@ -79,8 +79,15 @@ class Job extends BaseModel {
     return super.$beforeValidate ? super.$beforeValidate(jsonSchema, json, opt) : jsonSchema;
   }
 
-  $beforeInsert() {
-    super.$beforeInsert();
+  // WHO A JOB RUNS AS is its maker (hosts read recordCreatedBy to run it with
+  // that person's access), so the maker is never what a body says. A job saved
+  // through a request is the signed-in user's — the generic save puts
+  // req.user on the query context — whatever the body named; code with no
+  // request (keepSchedule, a host's own job) keeps what it set.
+  $beforeInsert(queryContext) {
+    super.$beforeInsert(queryContext);
+    var user = queryContext && queryContext.user;
+    if (user && user.id) this.recordCreatedBy = String(user.id);
     if (this.schedule && !this.nextRunAt) {
       try {
         var { computeNextRun } = require('../lib/cron');
@@ -94,6 +101,9 @@ class Job extends BaseModel {
   // cron, or a new zone, took effect only after the next run on the old one.
   // A caller that sets nextRunAt itself (keepSchedule, which keeps a due run
   // where it is) is left alone.
+  // A save never changes the maker either: @xeplr/db (>= 1.2) drops
+  // recordCreatedBy from every patch through query(), and @xeplr/base-apis
+  // (>= 3.2) drops it from every body.
   $beforeUpdate(opt, ctx) {
     super.$beforeUpdate(opt, ctx);
     if (typeof this.schedule === 'string' && this.schedule && this.nextRunAt === undefined) {
