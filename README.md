@@ -42,7 +42,9 @@ jobs.registerAction({
   execute: async function ({ input, system }) { return { said: 'hello ' + input.who } }
 })
 
-app.use('/api', jobs.router({ auth: authMiddleware }))
+// With @xeplr/base-apis' createApp: the router and its catalog together, so
+// every route is registered with your auth (see "Every route is registered").
+createApp(port, 'my-app', { routes: { '/api': { router: jobs.router(), catalog: jobs.catalog } } })
 jobs.startScheduler()                       // leave out in a process that only serves the UI
 ```
 
@@ -65,6 +67,7 @@ AUTH_URL=http://localhost:19141 npx xeplr-jobs-server
 |---|---|
 | `init(config)` | Register tenancy (`mts`), set up the executor, register the default actions, connect to the jobs database (created if missing). Resolves to the knex connection. Call once, first. |
 | `router(options?)` | Express router with the [routes](#routes). `options.auth`: one middleware, or `{ list, getById, save, delete }`. |
+| `catalog` | what `router()` serves, by group — mount the two together (see [Every route is registered](#every-route-is-registered)) |
 | `keepSchedule(id, spec, options?)` | Keep a schedule **another product owns** as an ordinary job — see [Schedules other products own](#schedules-other-products-own). `spec`: `{ name, description?, actionName, inputs?, cron, timezone? }`, or `null` to remove it. `options.system: true` for a [system job](#system-jobs). Resolves to the job (or `null`). |
 | `trigger(jobId, { inputs?, callbackUrl?, chain? }, options?)` | Start one run in-process, under the same input rule as `POST /jobs/:id/trigger`. Resolves at once to `{ occurrenceId, jobId, status: 'running' }`; throws with `err.code` `NOT_FOUND`, `BUSY` or `INPUTS_REFUSED`. Call it inside the job's tenant context. `options`: `overridableInputs`, `triggerType`. |
 | `stop(occurrenceId)` | Stop a run **this process** is working on: aborts its `system.signal`, so the action's query is cancelled in the database, and the occurrence ends `interrupted` (`error.name: 'Stopped'`, no retry). Returns `false` when the run is not in this process (finished, or another process runs it). |
@@ -203,6 +206,19 @@ Relative to where `router()` is mounted. Responses use xeplr's `{ code, message,
 **Auth on the router.** `genericRoute` paths get `options.auth` as given (one middleware, or per operation). Every other route above — including the `GET`s — is gated by the single middleware, or by `auth.save` when an object is passed; an object without `save` leaves them ungated.
 
 Queries go through the tenant-scoped models, so a caller sees and triggers only its own tenant's jobs.
+
+### Every route is registered
+
+`jobs.catalog` lists every route `router()` serves, with its group. Mount the two together with `@xeplr/base-apis` 3.3 and each route is registered with **your** auth at startup, with your prefix in front (`/api/jobs/:id/trigger`), mapped to Super Admin only. Nothing to copy and no path rows to write: the same package under `/api` in one app and `/ops` in another gets the right rows in each. `start()` does this for the standalone server.
+
+| group | routes |
+|---|---|
+| `jobs:view` | `GET /jobs`, `/jobs/:id`, `/jobs/:id/occurrences`, `/jobs/active`, `/jobs/run-contract`, `/job-occurrences`, `/job-occurrences/:id`, `/actions` |
+| `jobs:create` | `POST /jobs/save`, `/jobs/delete` |
+| `jobs:run` | `POST /jobs/:id/trigger`, `/jobs/run` |
+| `jobs:manage` | `POST /jobs/:id/pause`, `/jobs/:id/resume`, `/job-occurrences/save`, `/job-occurrences/delete` |
+
+**Your app grants the groups to its roles**, in its own `migrations-auth/` (by group name) or on the Access Matrix; until then only Super Admin may use them. `test/catalog.test.js` lists the real router and fails when a route is missing from the catalog, or the catalog names one that does not exist.
 
 ### Permissions (`migrations-auth/`)
 
@@ -376,7 +392,7 @@ npm test
 JOBS_TEST_PG='{"host":"localhost","port":5432,"user":"postgres","password":"…"}' npm test
 ```
 
-`test/triggerInputs.test.js` checks the input rule through the router. `test/keepSchedule.test.js` (real Postgres, two tenancy levels) checks keepSchedule — company, pause kept, due run kept, removal, another company's id refused — a system job (every company's, run by the scheduler with its `dueAt`, refused by every change route, Run now allowed), the time zone, a screen save moving `nextRunAt`, and `init({ migrate: true })`. `test/chains.test.js` runs on a real Postgres (a scratch database, created and dropped) and is skipped without `JOBS_TEST_PG`: every way a run ends reaches `onFinish` with its window and chain, cron runs included; a trigger fills only `window` and accepted inputs; a job cannot accept a connection; a callback URL receives the same envelope. `test/jobMaker.test.js` (real Postgres, through the router): a body naming another maker or `mtId1: '*'` is ignored on save and on patch; a job made by code keeps its given maker. `test/stop.test.js` (real Postgres, skipped without `JOBS_TEST_PG`): a job sleeping in Postgres is gone from `pg_stat_activity` after its time limit (`timedOut`), after `stop()` (`interrupted`, not retried) and after `shutdownInFlight()`.
+`test/catalog.test.js` (no database): the catalog is exactly the routes the real router serves, each with a declared group. `test/triggerInputs.test.js` checks the input rule through the router. `test/keepSchedule.test.js` (real Postgres, two tenancy levels) checks keepSchedule — company, pause kept, due run kept, removal, another company's id refused — a system job (every company's, run by the scheduler with its `dueAt`, refused by every change route, Run now allowed), the time zone, a screen save moving `nextRunAt`, and `init({ migrate: true })`. `test/chains.test.js` runs on a real Postgres (a scratch database, created and dropped) and is skipped without `JOBS_TEST_PG`: every way a run ends reaches `onFinish` with its window and chain, cron runs included; a trigger fills only `window` and accepted inputs; a job cannot accept a connection; a callback URL receives the same envelope. `test/jobMaker.test.js` (real Postgres, through the router): a body naming another maker or `mtId1: '*'` is ignored on save and on patch; a job made by code keeps its given maker. `test/stop.test.js` (real Postgres, skipped without `JOBS_TEST_PG`): a job sleeping in Postgres is gone from `pg_stat_activity` after its time limit (`timedOut`), after `stop()` (`interrupted`, not retried) and after `shutdownInFlight()`.
 
 ## License
 

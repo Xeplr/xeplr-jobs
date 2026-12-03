@@ -15,6 +15,7 @@ it knows nothing about steps; it only reports each finished run (`onFinish` / ca
 - `lib/cron.js` — `computeNextRun(cron, from, timezone)`, `isValidCron()` (cron-parser, `tz` = job's `timezone`, server zone when blank)
 - `lib/runContract.js` — `CONTRACT` (`window.*`, `previous.given.*`, `previous.used.*`), `bindRunValues()` replaces `{window.from}`-style bindings in inputs
 - `lib/notify.js` — `setOnFinish()`, `reportFinished()`, `notifyCallback()` (POST to callbackUrl, timeout + retries, timers unref'd), `outcomeOf()`
+- `lib/catalog.js` — every route `jobRouter` serves with its group (`jobs:view|create|run|manage`) + menus; exported as `catalog`, registered with the host's auth by base-apis `createApp` routes `{ router, catalog }` (`start()` does it)
 - `lib/jobRouter.js` — `createJobRouter()`: all routes; `refuseSystem()` guards system jobs; `DEFAULT_OVERRIDABLE_INPUTS`
 - `lib/migrate.js` — `migrateUp()`; `bin/migrate.js` (CLI `xeplr-jobs-migrate`, env only), `bin/server.js` (`JOBS_CONFIG`, `JOBS_MTS`, `JOBS_PORT`)
 - `models/Job.js` (recomputes `nextRunAt` on insert/update from `schedule` + `timezone`), `models/JobOccurrence.js`
@@ -37,7 +38,7 @@ it knows nothing about steps; it only reports each finished run (`onFinish` / ca
 - Stuck-run handling → `lib/scheduler.js` → `reapTimedOut()`
 - Finished-run envelope → `lib/notify.js` → `outcomeOf()`
 - Owned/system schedule rules → `lib/keep.js` → `keepSchedule()`
-- New route → `lib/jobRouter.js` + a new `migrations-auth/000N_*.sql` (`apis` row, group, role mappings) in the same change
+- New route → `lib/jobRouter.js` + its line in `lib/catalog.js` (`test/catalog.test.js` fails otherwise); the host's grants are by group, so a route in an existing group needs no migration
 - New column → new `migrations/00NN_*.js` + `models/Job.js` jsonSchema
 
 ## Rules and traps
@@ -53,5 +54,5 @@ it knows nothing about steps; it only reports each finished run (`onFinish` / ca
 - Workspace rules: no DB-name default (`DB_JOBS` required); every route gets its `migrations-auth` row; README per change (see /CLAUDE.md of the workspace).
 
 ## Test
-- `npm test` (`node --test test/*.test.js`). `test/triggerInputs.test.js` runs without a DB.
+- `npm test` (`node --test test/*.test.js`). `test/triggerInputs.test.js` and `test/catalog.test.js` (catalog == real router, via devDep `@xeplr/auth` `catalogCheck`) run without a DB.
 - `JOBS_TEST_PG='{"host":"localhost","port":5432,"user":"vikasbhandari","password":""}' npm test` — `test/keepSchedule.test.js` (keepSchedule, system jobs, timezone, `migrate:true`) `test/chains.test.js` (onFinish envelope, trigger input rule, callbackUrl) and `test/jobMaker.test.js` (body maker/company ignored on save + patch) and `test/stop.test.js` (pg_sleep action: gone from `pg_stat_activity` after time limit / `stop()` / shutdown) create and drop scratch databases; skipped without `JOBS_TEST_PG`.
