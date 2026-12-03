@@ -303,7 +303,11 @@ async function start(config) {
     auth: config.auth,
     corsOptions: config.corsOptions,
     middleware: config.middleware,
-    routes: { '/': router(config.routerOptions) }
+    // With its catalog, so each route is registered with the auth service
+    // (@xeplr/base-apis 3.3). Not when the server is public on purpose: there
+    // is no auth to tell.
+    routes: { '/': config.auth === false ? router(config.routerOptions)
+      : { router: router(config.routerOptions), catalog: require('./lib/catalog') } }
   });
 
   if (config.startScheduler !== false) {
@@ -335,6 +339,9 @@ module.exports = {
   requiredEnv,
   init,
   router,
+  // What router() serves, by group: mount the two together and
+  // @xeplr/base-apis registers each route with the app's auth (lib/catalog.js).
+  catalog: require('./lib/catalog'),
   trigger,
   keepSchedule,
   // Stop a run this process is working on: aborts its signal, so the action's
