@@ -35,6 +35,7 @@ class Job extends BaseModel {
         // A job of the install itself (the workflow engine's due work),
         // listed to every company and changed by no one. See migrations/0012.
         system: { type: 'boolean' },
+        hidden: { type: 'boolean' },
         // DERIVED, and rewritten on every save and every run — which is
         // exactly why startAt below cannot be folded into it.
         nextRunAt: { type: ['string', 'null'] },
