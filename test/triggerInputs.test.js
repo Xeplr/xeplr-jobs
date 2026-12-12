@@ -16,11 +16,24 @@ var unbound = require('../models');
 function stubModels() {
   var jobs = { j1: { id: 'j1', running: false }, j2: { id: 'j2', running: false } };
   var Job = Object.create(unbound.Job);
+  // The few query steps the router uses: a filter on a column (hidden jobs,
+  // migrations/0013 — none here), by id, by ids, the first.
   Job.query = function() {
-    return {
-      findById: async function(id) { return jobs[id] || null; },
-      whereIn: async function(col, ids) { return ids.map(function(id) { return jobs[id]; }).filter(Boolean); }
+    var only = function() { return true; };
+    var q = {
+      where: function(col, value) { var before = only; only = function(j) { return before(j) && Boolean(j[col]) === value; }; return q; },
+      findById: async function(id) { var j = jobs[id]; return j && only(j) ? j : null; },
+      whereIn: function(col, ids) {
+        var list = function() { return ids.map(function(id) { return jobs[id]; }).filter(function(j) { return j && only(j); }); };
+        var chain = {
+          where: function(c, v) { q.where(c, v); return chain; },
+          first: async function() { return list()[0]; },
+          then: function(ok, bad) { return Promise.resolve(list()).then(ok, bad); }
+        };
+        return chain;
+      }
     };
+    return q;
   };
   return Object.assign({}, unbound, { Job: Job });
 }
