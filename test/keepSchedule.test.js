@@ -245,3 +245,38 @@ test('saving a new cron or time zone on the screen moves the next run', { skip: 
     assert.equal(new Date((await Job.query().findById(job.id)).nextRunAt).getTime(), local.getTime(), 'a save that does not touch the schedule leaves it');
   });
 });
+
+test('a schedule moved while its job is running keeps its new next run when the run finishes', { skip: skip }, async function() {
+  var release;
+  var started = new Promise(function(resolve) {
+    jobs.registerAction({
+      name: 'keep-slow',
+      inputSchema: [],
+      execute: function() { resolve(); return new Promise(function(done) { release = function() { done({ ok: true }); }; }); }
+    });
+  });
+  var Job = jobs.boundModels().Job;
+  await runWithMt(A, function() {
+    return jobs.keepSchedule('wfSlow', { name: 'Mondays 9', actionName: 'keep-slow', cron: '0 9 * * 1', timezone: 'Asia/Kolkata' });
+  });
+  await conn('jobs').where({ id: 'wfSlow' }).update({ nextRunAt: new Date(Date.now() - 1000).toISOString() });
+  jobs.startScheduler({ intervalMs: 100 });
+  try {
+    await started;
+    // Moved while it runs, as a workflow saved with a new schedule does.
+    await runWithMt(A, function() {
+      return jobs.keepSchedule('wfSlow', { name: 'Mondays 9', actionName: 'keep-slow', cron: '15 6 * * *', timezone: 'Europe/London' });
+    });
+    release();
+    var after = await waitFor(async function() {
+      var row = await conn('jobs').where({ id: 'wfSlow' }).first();
+      return row && !row.running ? row : null;
+    });
+    assert.equal(after.schedule, '15 6 * * *');
+    var expected = cron.computeNextRun('15 6 * * *', null, 'Europe/London');
+    assert.equal(new Date(after.nextRunAt).getTime(), expected.getTime(), 'the new schedule\'s next run, not the one the run started with');
+  } finally {
+    jobs.stopScheduler();
+    await runWithMt(A, function() { return Job.query().findById('wfSlow').patch({ status: 'pause' }); });
+  }
+});
