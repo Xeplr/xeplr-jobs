@@ -63,6 +63,13 @@ test('a time zone decides when a cron is next due; blank is the server\'s', func
   var from = new Date('2026-11-25T00:00:00Z');
   assert.equal(cron.computeNextRun('0 9 * * *', from, 'Asia/Kolkata').toISOString(), '2026-11-25T03:30:00.000Z');
   assert.equal(cron.computeNextRun('0 9 * * *', from, 'Europe/London').toISOString(), '2026-11-25T09:00:00.000Z');
+  // cron-parser 5: every 15 minutes, the 1st of the month; nonsense and a misspelt zone refused.
+  assert.equal(cron.computeNextRun('*/15 * * * *', new Date('2026-12-22T00:07:00Z')).toISOString(), '2026-12-22T00:15:00.000Z');
+  assert.equal(cron.computeNextRun('0 9 1 * *', new Date('2026-12-22T00:00:00Z'), 'Asia/Kolkata').toISOString(), '2027-01-01T03:30:00.000Z');
+  assert.equal(cron.isValidCron('0 9 * * 1', 'Asia/Kolkata'), true);
+  assert.equal(cron.isValidCron('nope'), false);
+  assert.equal(cron.isValidCron('61 9 * * *'), false);
+  assert.equal(cron.isValidCron('0 9 * * 1', 'Not/AZone'), false);
   assert.equal(cron.computeNextRun('0 9 * * *', from).getHours(), 9);
   assert.equal(cron.isValidCron('0 9 * * *', 'Asia/Kolkata'), true);
   assert.equal(cron.isValidCron('not a cron'), false);
