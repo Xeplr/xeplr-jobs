@@ -129,6 +129,8 @@ AUTH_URL=http://localhost:19141 npx xeplr-jobs-server
 | `timeoutMinutes` | Reaper tolerance for this job. `NULL` = the scheduler's default. |
 | `incrementalMode` | **Which rows each run takes — the job's decision, not the action's.** `NULL`: not incremental, the job runs on its own inputs. `period`: since the last successful run (`{ from: coveredTo, to: now }`). `watermark`: continue from what the target already holds; the window says `{ start: 'highest', reloadDays }` and the action resolves it. |
 | `reloadDays` | `watermark` only: re-read the last N days as well (a row edited after it was loaded). `NULL` = none. |
+| `historyFrom` | `period` only: where the history starts. The first run's `from` while nothing is covered yet (once something is, `coveredTo` wins). `NULL` = a first run with no lower edge, everything up to now. |
+| `pieceSize` | `period` only: **load the history in pieces** — `hour`, `day`, `week` or `month`. Each run covers one piece (`from` → `from` + piece, never past now). Needs `historyFrom`. See [Loading a big history in pieces](#loading-a-big-history-in-pieces). `NULL` = one run up to now. |
 | `acceptsInputs` | Input names a trigger may fill on this job, on top of `window`: what a chain may pass in, e.g. `["region"]`. A name containing `connection` is refused on save and at trigger time. `NULL` = only `window`. |
 
 Maintained by the package: `running` (the per-job lock), `nextRunAt` (computed from `schedule` in its `timezone` on insert when not given, on a save that sends a `schedule`, and after every cron run), `system` (a [system job](#system-jobs) — set only by `keepSchedule(..., { system: true })`), `hidden` (a [hidden job](#hidden-jobs) — set only by `keepSchedule`, migration 0013), `coveredTo` (end of the last successfully covered window), plus `id`, `isActive`, `mtId1–4` and the audit columns.
@@ -182,6 +184,25 @@ They are the same facts the action gets in `system` (`runFacts()` in `lib/execut
 ```
 
 A job whose inputs bind the window (`{window.*}` or `{previous.*}`) is not also handed it as its action's `window` input (unless its author set one), so a procedure that refuses a window it has no parameter names for runs normally. Binding only `{run.*}` places no period, so such a job still gets its `window`. A window passed in by a trigger fills the dates of the job's **own** `window` input when it has one, keeping the rest of what its author set (`fromParam`, `column`…) rather than replacing it.
+
+### Loading a big history in pieces
+
+A `period` job's first run covers everything up to now in one run. On a big source that run outlives its time limit and is stopped; coverage only moves on success, so the next run tries the same everything again, and never gets anywhere.
+
+Give the job a start and a piece size:
+
+```js
+{ incrementalMode: 'period', historyFrom: '2023-01-01T00:00:00Z', pieceSize: 'day', schedule: '0 * * * *' }
+```
+
+- Each run covers one piece: 1 Jan → 2 Jan, then 2 Jan → 3 Jan, … never past now. The action gets an ordinary window (`{ from, to }` and the job's own window fields), and never knows it is a piece.
+- After a piece succeeds, a **scheduled** job is due again at once (the scheduler picks it at its next tick), so the history loads back to back. Each piece is its own run, with its own time limit, retries and row in the history.
+- Caught up, the run goes to now and the job is due on its schedule again. After a long outage it catches up in pieces the same way.
+- A failed piece is never skipped: `coveredTo` stays, and the same piece is tried at the next slot.
+- A job with **no schedule** moves one piece per Run now.
+- Pieces are cut in UTC from `historyFrom` (a month is a calendar month). `watermark` runs are not cut: they start from what the target holds, which only the action can see.
+
+A piece is one run, so what a stopped piece leaves behind is the action's business, as for any run: an upsert or a staged write repeats it cleanly; a plain unstaged append writes the rows it got to again.
 
 ### What the action receives
 
@@ -310,6 +331,8 @@ Knex migrations in `migrations/`, run against the jobs database:
 | `0010_jobs_reload_days` | `reloadDays`. |
 | `0011_jobs_timezone` | `timezone` (nullable: the server's zone). |
 | `0012_jobs_system` | `system` (default `false`). |
+| `0013_jobs_hidden` | `hidden` (default `false`). |
+| `0014_jobs_history_pieces` | `historyFrom`, `pieceSize`. |
 
 An app that embeds jobs passes `init({ migrate: true })` in the process that serves its API, and these run on start.
 
@@ -389,6 +412,7 @@ await jobs.keepSchedule(workflowId, null)    // removed: unpublished, switched o
 | **Only cron runs move `nextRunAt`.** `startAt` is a separate column. | A manual run crossing a slot used to eat that slot. `nextRunAt` is rewritten from the cron expression, so a start date stored there would be overwritten. |
 | **Incremental windows** (`incrementalMode: 'period'`): the action's `inputs.window` gets `from = coveredTo`, `to = now` (half-open, `from <= x < to`), keeping the job's other window fields. `coveredTo` advances **only on success**, only if the reaper had not already written the run off, and **not** when the trigger supplied its own `window`. | A failed 10:00 run leaves coverage at 09:00 so the 11:00 run covers 09:00–11:00 by itself. No +1 second: on a half-open window it would open a gap. A caller's window is a backfill whose `to` is in the past. |
 | **Continue from what is loaded** (`incrementalMode: 'watermark'`): the window is `{ start: 'highest', reloadDays }` with the job's other window fields, and no dates. The action reads its own target's highest value. `coveredTo` is never moved. An unknown `incrementalMode` fails the run with a message. | Only the action can see its target. An action that does not know `start: 'highest'` must refuse it: running it with no dates would move everything. |
+| **History in pieces** (`period` with `pieceSize`): while `from` + one piece is before now, the run covers that piece alone; when it succeeds, a scheduled job is due again **at once**, so the history loads piece after piece, each its own run. Caught up, the window goes to now and the job is due on its schedule as usual. A failed piece leaves `coveredTo` where it was and is tried again at the next slot. No `historyFrom` and nothing covered: the run fails, saying so. | One run over 100 million rows outlives its time limit, is stopped, and — coverage moving only on success — the next run tries the same everything again, for ever. A piece small enough to finish always makes progress. |
 | **A range from outside always wins.** A trigger's `window` with `from` or `to` replaces the job's `start`/`reloadDays`, so a workflow asking for 1–15 October gets exactly that. | A range somebody asked for that is silently replaced by the job's own start is the worst way to be wrong. |
 | **Trigger overrides are shallow**: each top-level key in `inputs` replaces the job's key; `undefined` is ignored, `null` is kept. The job row is not changed. | Half-merging a `window` or a column mapping produces a shape nobody authored. |
 | `POST /jobs/run` takes overrides **per job id**. | The jobs share nothing; one shared object would land a window meant for one job on another with a same-named field. |
