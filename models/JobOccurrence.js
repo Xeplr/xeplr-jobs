@@ -38,6 +38,9 @@ class JobOccurrence extends BaseModel {
         callbackUrl: { type: ['string', 'null'] },
         // What the trigger handed in to travel with this run. See migrations/0009.
         chain: { type: ['object', 'null'] },
+        // Handed to something that finishes later (a workflow): who has it and
+        // what finishing it may do. See migrations/0015.
+        handOff: { type: ['object', 'null'] },
         retryCount: { type: 'integer' },
         triggeredBy: { type: 'object' },
         durationMs: { type: ['integer', 'null'] },
