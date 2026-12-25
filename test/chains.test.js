@@ -312,7 +312,54 @@ test('the job before\'s given and used ranges bind too', { skip: skip }, async f
 test('the run contract names this run\'s window and the job before\'s two ranges', function() {
   var c = require('../lib/runContract');
   assert.deepEqual(c.CONTRACT.map(function(f) { return f.key; }), ['window.from', 'window.to',
-    'previous.given.from', 'previous.given.to', 'previous.used.from', 'previous.used.to']);
+    'previous.given.from', 'previous.given.to', 'previous.used.from', 'previous.used.to',
+    'run.dueAt', 'run.startedAt', 'run.jobId', 'run.jobName', 'run.occurrenceId', 'run.triggeredBy']);
   assert.ok(c.CONTRACT.every(function(f) { return f.group && f.label; }));
   assert.deepEqual(c.bindRunValues(['{window.from}', 7, null, '{window.other}'], { from: 1 }), [1, 7, null, '{window.other}']);
+});
+
+test('{run.*} binds which run this is; a period binding is still told apart', function() {
+  var c = require('../lib/runContract');
+  var run = { dueAt: '2026-12-25T03:30:00.000Z', startedAt: '2026-12-25T03:30:04.000Z', jobName: 'Nightly' };
+  assert.deepEqual(c.bindRunValues(['{run.dueAt}', 'Run of {run.jobName}', '{run.jobId}'], { window: null, run: run }),
+    ['2026-12-25T03:30:00.000Z', 'Run of Nightly', null]);
+  assert.equal(c.usesWindowBinding({ params: ['{run.dueAt}'] }), false, 'a run binding places no period');
+  assert.equal(c.usesWindowBinding({ params: ['{run.dueAt}', '{window.from}'] }), true);
+  assert.equal(c.usesWindowBinding('{previous.used.to}'), true);
+  assert.equal(c.usesWindowBinding('{window.other} {run.dueAt}'), false, 'only the contract\'s own names');
+});
+
+test('a run started by hand binds itself: due = started, manual, its ids and name', { skip: skip }, async function() {
+  var seen;
+  jobs.registerAction({ name: 'run-facts', inputSchema: [{ name: 'params', type: 'array' }, { name: 'window', type: 'object' }],
+    execute: async function(ctx) { seen = { params: ctx.input.params, window: ctx.input.window, system: ctx.system }; return {}; } });
+  var job = await saveJob({ name: 'Stock snapshot', actionName: 'run-facts', incrementalMode: 'period',
+    inputs: { window: { column: 'at' }, params: ['{run.dueAt}', '{run.startedAt}', '{run.jobId}', '{run.jobName}',
+      '{run.occurrenceId}', '{run.triggeredBy}', 'taken {run.dueAt}'] } });
+  var started = await jobs.trigger(job.id, {});
+  await reportFor(started.occurrenceId);
+  var p = seen.params;
+  assert.equal(p[0], p[1], 'a run started by hand is for the time it started');
+  assert.equal(p[1], seen.system.startedAt, 'the same start the action gets in system');
+  assert.deepEqual(p.slice(2, 6), [job.id, 'Stock snapshot', started.occurrenceId, 'manual']);
+  assert.equal(p[6], 'taken ' + p[0]);
+  assert.equal(seen.window.column, 'at', 'binding only {run.*} still hands over the window');
+  assert.ok(seen.window.to);
+});
+
+test('a cron run binds the slot it is for, not the moment it was picked', { skip: skip }, async function() {
+  var seen;
+  jobs.registerAction({ name: 'run-slot', inputSchema: [{ name: 'params', type: 'array' }],
+    execute: async function(ctx) { seen = { params: ctx.input.params, system: ctx.system }; return {}; } });
+  var slot = new Date(Date.now() - 60000);
+  slot.setUTCMilliseconds(0);
+  var job = await saveJob({ name: 'Hourly', actionName: 'run-slot', schedule: '0 * * * *', nextRunAt: slot.toISOString(),
+    inputs: { params: ['{run.dueAt}', '{run.startedAt}', '{run.triggeredBy}'] } });
+  jobs.startScheduler({ intervalMs: 100 });
+  await waitFor(function() { return finished.find(function(f) { return f.output.jobId === job.id; }); });
+  jobs.stopScheduler();
+  assert.equal(seen.params[0], slot.toISOString());
+  assert.equal(seen.params[0], seen.system.dueAt);
+  assert.notEqual(seen.params[1], seen.params[0], 'it started after its slot');
+  assert.equal(seen.params[2], 'cron');
 });

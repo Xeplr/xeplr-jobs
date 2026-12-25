@@ -100,6 +100,7 @@ test('GET /jobs/run-contract answers what every run receives', async function() 
     var body = await res.json();
     assert.equal(res.status, 200);
     assert.deepEqual(body.dataArray.slice(0, 2).map(function(f) { return f.key; }), ['window.from', 'window.to']);
-    assert.equal(body.dataArray.length, 6);
+    assert.equal(body.dataArray.length, 12);
+    assert.ok(body.dataArray.some(function(f) { return f.key === 'run.dueAt' && f.group === 'This job\'s run'; }), 'this run itself is offered too');
   } finally { await new Promise(function(r) { server.close(r); }); }
 });

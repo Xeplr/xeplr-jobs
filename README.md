@@ -154,7 +154,7 @@ A run covers a period, its **window**: `{ from, to }`, half-open. It comes from 
 
 A run started by the job before it also receives **that job's two ranges**, from what every job reports when it ends: `previous.given` (the range it was given) and `previous.used` (the range its action reports it actually covered). The workflow engine passes them in the trigger's `chain.previous`.
 
-That shape is a fixed contract (`lib/runContract.js`, `GET /jobs/run-contract`: `[{ key, group, label, description }]`), so **any input can bind to it**: `{window.from}`, `{window.to}`, `{previous.given.from}`, `{previous.given.to}`, `{previous.used.from}`, `{previous.used.to}` are replaced with the run's values just before the action runs. A string that is only the binding gets the value itself (`null` with no window); one inside text gets it as text. Nothing else binds. A procedure's dates, for example:
+That shape is a fixed contract (`lib/runContract.js`, `GET /jobs/run-contract`: `[{ key, group, label, description }]`), so **any input can bind to it**: `{window.from}`, `{window.to}`, `{previous.given.from}`, `{previous.given.to}`, `{previous.used.from}`, `{previous.used.to}` and this run's own `{run.*}` (below) are replaced with the run's values just before the action runs. A string that is only the binding gets the value itself (`null` with no window); one inside text gets it as text. Nothing else binds. A procedure's dates, for example:
 
 ```json
 { "params": [ { "name": "startDate", "value": "{window.from}" },
@@ -162,7 +162,26 @@ That shape is a fixed contract (`lib/runContract.js`, `GET /jobs/run-contract`: 
               { "name": "region",    "value": "north" } ] }
 ```
 
-A job whose inputs bind the window this way is not also handed it as its action's `window` input (unless its author set one), so a procedure that refuses a window it has no parameter names for runs normally. A window passed in by a trigger fills the dates of the job's **own** `window` input when it has one, keeping the rest of what its author set (`fromParam`, `column`…) rather than replacing it.
+#### This job's run: `{run.*}`
+
+Every run can also pass **itself** into its inputs: which job, which run, and when.
+
+| Binding | Value |
+|---|---|
+| `{run.dueAt}` | The time slot a scheduled run is for (`09:00` even when it was picked a few seconds late, or after the process was down). A run started by hand or by a trigger is for "now", so it gets the time it started. Never empty. |
+| `{run.startedAt}` | When this run actually started. |
+| `{run.jobId}` / `{run.jobName}` | The job being run. |
+| `{run.occurrenceId}` | This run's id, as listed in the job's runs. |
+| `{run.triggeredBy}` | What started it: `cron` (its schedule), `manual` (Run now), or another trigger's type. |
+
+They are the same facts the action gets in `system` (`runFacts()` in `lib/execute.js`), so an input and an action's code never disagree about which run this is. A stock snapshot stamped with the slot it is for:
+
+```json
+{ "params": [ { "name": "snapshotAt", "value": "{run.dueAt}" },
+              { "name": "jobRun",     "value": "{run.occurrenceId}" } ] }
+```
+
+A job whose inputs bind the window (`{window.*}` or `{previous.*}`) is not also handed it as its action's `window` input (unless its author set one), so a procedure that refuses a window it has no parameter names for runs normally. Binding only `{run.*}` places no period, so such a job still gets its `window`. A window passed in by a trigger fills the dates of the job's **own** `window` input when it has one, keeping the rest of what its author set (`fromParam`, `column`…) rather than replacing it.
 
 ### What the action receives
 
@@ -203,7 +222,7 @@ A [hidden job](#hidden-jobs) is on no list and in no run history except Super Ad
 | `GET /job-occurrences/:id` | One occurrence. |
 | `POST /job-occurrences/save`, `POST /job-occurrences/delete` | `genericRoute` save / soft delete. |
 | `GET /actions` | The action registry: `[{ name, description, inputSchema, outputSchema, requires }]`. |
-| `GET /jobs/run-contract` | What every run receives, as names an input binds to: `[{ key: 'window.from', group, label, description }, …]` — this run's window and the job before's given and used ranges. For a form's dropdowns. |
+| `GET /jobs/run-contract` | What every run receives, as names an input binds to: `[{ key: 'window.from', group, label, description }, …]` — this run's window, the job before's given and used ranges, and this run itself (`run.*`). For a form's dropdowns. |
 
 **Auth on the router.** `genericRoute` paths get `options.auth` as given (one middleware, or per operation). Every other route above — including the `GET`s — is gated by the single middleware, or by `auth.save` when an object is passed; an object without `save` leaves them ungated.
 
@@ -399,7 +418,7 @@ npm test
 JOBS_TEST_PG='{"host":"localhost","port":5432,"user":"postgres","password":"…"}' npm test
 ```
 
-`test/catalog.test.js` (no database): the catalog is exactly the routes the real router serves, each with a declared group. `test/triggerInputs.test.js` checks the input rule through the router. `test/keepSchedule.test.js` (real Postgres, two tenancy levels) checks keepSchedule — company, pause kept, due run kept, removal, another company's id refused — a system job (every company's, run by the scheduler with its `dueAt`, refused by every change route, Run now allowed), the time zone, a screen save moving `nextRunAt`, and `init({ migrate: true })`. `test/chains.test.js` runs on a real Postgres (a scratch database, created and dropped) and is skipped without `JOBS_TEST_PG`: every way a run ends reaches `onFinish` with its window and chain, cron runs included; a trigger fills only `window` and accepted inputs; a job cannot accept a connection; a callback URL receives the same envelope. `test/jobMaker.test.js` (real Postgres, through the router): a body naming another maker or `mtId1: '*'` is ignored on save and on patch; a job made by code keeps its given maker. `test/hiddenJobs.test.js` (real Postgres, through the router): keepSchedule makes a hidden job and switches it on and off; for a company admin every list, history and route leaves it out (404); Super Admin sees it and runs it; no route changes it. `test/stop.test.js` (real Postgres, skipped without `JOBS_TEST_PG`): a job sleeping in Postgres is gone from `pg_stat_activity` after its time limit (`timedOut`), after `stop()` (`interrupted`, not retried) and after `shutdownInFlight()`.
+`test/catalog.test.js` (no database): the catalog is exactly the routes the real router serves, each with a declared group. `test/triggerInputs.test.js` checks the input rule through the router. `test/keepSchedule.test.js` (real Postgres, two tenancy levels) checks keepSchedule — company, pause kept, due run kept, removal, another company's id refused — a system job (every company's, run by the scheduler with its `dueAt`, refused by every change route, Run now allowed), the time zone, a screen save moving `nextRunAt`, and `init({ migrate: true })`. `test/chains.test.js` runs on a real Postgres (a scratch database, created and dropped) and is skipped without `JOBS_TEST_PG`: every way a run ends reaches `onFinish` with its window and chain, cron runs included; a trigger fills only `window` and accepted inputs; a job cannot accept a connection; a callback URL receives the same envelope; `{run.*}` binds a run by hand (due = started, `manual`, its ids and name, window still handed over) and a cron run (the slot it is for, `cron`). `test/jobMaker.test.js` (real Postgres, through the router): a body naming another maker or `mtId1: '*'` is ignored on save and on patch; a job made by code keeps its given maker. `test/hiddenJobs.test.js` (real Postgres, through the router): keepSchedule makes a hidden job and switches it on and off; for a company admin every list, history and route leaves it out (404); Super Admin sees it and runs it; no route changes it. `test/stop.test.js` (real Postgres, skipped without `JOBS_TEST_PG`): a job sleeping in Postgres is gone from `pg_stat_activity` after its time limit (`timedOut`), after `stop()` (`interrupted`, not retried) and after `shutdownInFlight()`.
 
 ## License
 
