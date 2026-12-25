@@ -119,7 +119,16 @@ test('a scheduled job loads its history piece after piece, then is due on its sc
   assert.ok(w[4].to > daysAgo(0), 'the last run goes up to now');
   assert.ok(w.every(function(x) { return x.column === 'createdAt' && !('piece' in x); }), 'the action sees its own window, no bookkeeping');
   var { Job } = jobs.boundModels();
-  var after = await Job.query().findById(job.id);
+  // The finish report comes just BEFORE the lock is released and the next
+  // run written: wait for the release, not for the report.
+  var after;
+  var until = Date.now() + 5000;
+  do {
+    after = await Job.query().findById(job.id);
+    if (!after.running) break;
+    await new Promise(function(r) { setTimeout(r, 25); });
+  } while (Date.now() < until);
+  assert.equal(after.running, false, 'released');
   assert.equal(new Date(after.coveredTo).toISOString(), w[4].to);
   assert.ok(new Date(after.nextRunAt) > new Date(), 'caught up: due at its next 03:00, not at once');
 });
