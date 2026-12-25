@@ -68,10 +68,11 @@ AUTH_URL=http://localhost:19141 npx xeplr-jobs-server
 | `init(config)` | Register tenancy (`mts`), set up the executor, register the default actions, connect to the jobs database (created if missing). Resolves to the knex connection. Call once, first. |
 | `router(options?)` | Express router with the [routes](#routes). `options.auth`: one middleware, or `{ list, getById, save, delete }`. |
 | `catalog` | what `router()` serves, by group — mount the two together (see [Every route is registered](#every-route-is-registered)) |
-| `keepSchedule(id, spec, options?)` | Keep a schedule **another product owns** as an ordinary job — see [Schedules other products own](#schedules-other-products-own). `spec`: `{ name, description?, actionName, inputs?, cron, timezone?, hidden?, active? }`, or `null` to remove it (`hidden`: a [hidden job](#hidden-jobs); `active`: switch it on or off). `options.system: true` for a [system job](#system-jobs). Resolves to the job (or `null`). |
+| `keepSchedule(id, spec, options?)` | Keep a schedule **another product owns** as an ordinary job — see [Schedules other products own](#schedules-other-products-own). `spec`: `{ name, description?, actionName, inputs?, cron, timezone?, hidden?, active?, incremental? }`, or `null` to remove it (`hidden`: a [hidden job](#hidden-jobs); `active`: switch it on or off; `incremental`: `'period'` = each run gets the window since the last successful run, `null` = none, left out = unchanged). `options.system: true` for a [system job](#system-jobs). Resolves to the job (or `null`). |
 | `trigger(jobId, { inputs?, callbackUrl?, chain? }, options?)` | Start one run in-process, under the same input rule as `POST /jobs/:id/trigger`. Resolves at once to `{ occurrenceId, jobId, status: 'running' }`; throws with `err.code` `NOT_FOUND`, `BUSY` or `INPUTS_REFUSED`. Call it inside the job's tenant context. `options`: `overridableInputs`, `triggerType`. |
 | `stop(occurrenceId)` | Stop a run **this process** is working on: aborts its `system.signal`, so the action's query is cancelled in the database, and the occurrence ends `interrupted` (`error.name: 'Stopped'`, no retry). Returns `false` when the run is not in this process (finished, or another process runs it). |
 | `startScheduler(config?)` | Start the picker/reaper loop. Warns if tenancy is not registered. Returns `{ stop }`. Throws if already started. |
+| `finishHandedOff(occurrenceId, result)` | Close a run its action [handed off](#runs-handed-to-a-workflow) — `result`: `{ status: 'success' \| 'failed', output?, error? }`. Success moves `coveredTo`; the lock is released and the run reported (onFinish, callbackUrl). Resolves to `{ closed, status }`; a run no longer waiting is left as it is (`closed: false`). |
 | `stopScheduler()` | Stop the loop and remove its SIGTERM/SIGINT handlers. |
 | `start(config?)` | `init()`, then an Express server from `@xeplr/base-apis` with `router()` at `/`, then `startScheduler()` unless `startScheduler: false`. Resolves to the app. |
 | `models` | `{ Job, JobOccurrence }` — **unbound** Objection classes (no connection attached). |
@@ -142,13 +143,14 @@ A job is picked when `status = 'ready' AND running = false AND schedule IS NOT N
 | status | written by | means |
 |---|---|---|
 | `running` | executor | In flight. `progress` may hold `{ rowsRead, batches, at }`. |
+| `waiting` | executor | [Handed off](#runs-handed-to-a-workflow) to a workflow, which has not reported yet. `handOff` = `{ by, at, advances, piece }`, `output` = what the action returned (which workflow run). The job stays locked. |
 | `success` | executor | The action returned. `output` holds its return value. |
 | `failed` | executor | The action (or the framework before it) reported an error. `error` holds `{ name, message, stack? }`. |
 | `skipped` | executor | A manual trigger found the job locked (`error.message = 'target busy'`). Cron ticks that lose the lock record nothing. |
-| `timedOut` | executor / reaper | Executor: the run passed its time limit, its signal was aborted and the action stopped (`error.name: 'TimedOut'`). Reaper: still `running` past the tolerance — the worker never reported. If it later finishes, `lateFinish` records `{ status, durationMs, ranForMinutes, finishedAt, note }` and the status stays `timedOut`. |
+| `timedOut` | executor / reaper | Executor: the run passed its time limit, its signal was aborted and the action stopped (`error.name: 'TimedOut'`). Reaper: still `running` (or `waiting`) past the tolerance — the worker, or the workflow it was handed to, never reported. If it later finishes, `lateFinish` records `{ status, durationMs, ranForMinutes, finishedAt, note }` and the status stays `timedOut`. |
 | `interrupted` | shutdown handler / `stop()` | The process received SIGTERM/SIGINT while the run was in flight, or someone called `stop(occurrenceId)` (`error.name: 'Stopped'`). Either way the run's signal is aborted first, so its query does not keep running in the database. |
 
-Also on each occurrence: `input` (the merged, **unresolved** inputs the run used), `retryCount`, `triggeredBy` (`{ type: 'cron' | 'manual' | … }`), `durationMs`, `startedAt`, `endedAt`, `callbackUrl`, `chain` (what the trigger handed in to travel with the run, returned untouched when it ends).
+Also on each occurrence: `input` (the merged, **unresolved** inputs the run used), `retryCount`, `triggeredBy` (`{ type: 'cron' | 'manual' | … }`), `durationMs`, `startedAt`, `endedAt`, `callbackUrl`, `chain` (what the trigger handed in to travel with the run, returned untouched when it ends), `handOff` (a run [handed off](#runs-handed-to-a-workflow), migration 0015).
 
 ### What every run receives: the window
 
@@ -204,18 +206,39 @@ Give the job a start and a piece size:
 
 A piece is one run, so what a stopped piece leaves behind is the action's business, as for any run: an upsert or a staged write repeats it cleanly; a plain unstaged append writes the rows it got to again.
 
+### Runs handed to a workflow
+
+A job whose action **starts** something that finishes later — a workflow "since the last successful run" (`@xeplr/workflow-engine` 5.13+) — must not count its window as loaded when the action returns: the workflow has only started. So the action hands the run off:
+
+```js
+execute: async function({ input, system }) {
+  await system.handOff({ by: 'workflow' })      // BEFORE starting it
+  var run = await startTheWorkflow(input.window, system.occurrenceId)
+  return { runId: run.id }
+}
+// …later, when the workflow ends (the engine does this through its host's finishJob):
+await jobs.finishHandedOff(occurrenceId, { status: 'success', output: { runId } })
+```
+
+- The run is `waiting` and the job **stays locked**: the next slot does not load the same period beside it (a manual trigger is refused as busy). A cron run's next slot is set when it is handed off, so the job is not due the moment it is released.
+- `finishHandedOff` with `success` moves `coveredTo` to the end of the run's window (when the run used the window jobs computed), releases the lock and reports the run like any other. A piece of history makes a scheduled job due again at once. `failed` leaves `coveredTo` where it was, so the next run loads the same period again.
+- **No report within the job's time limit** (`timeoutMinutes`, else the host's, else 30): the reaper writes it off as `timedOut` and releases the lock; its window is not counted. A report that comes after that changes nothing but `lateFinish`.
+- Hand off **before** starting the work, so work that ends at once finds the run already waiting. An action that hands off and then fails started nothing: its run is closed as failed at once.
+
 ### What the action receives
 
 ```js
 execute({
   input,        // job.inputs, + the computed window, + the trigger's overrides, with *ConnectionInfoId resolved
-  system: { jobId, occurrenceId, startedAt, triggeredBy: { type }, dueAt, onProgress, signal }   // same object on every retry
+  system: { jobId, occurrenceId, startedAt, triggeredBy: { type }, dueAt, onProgress, signal, handOff }   // same object on every retry
 })
 ```
 
 `system.dueAt` is the slot a **cron** run was picked for (its `nextRunAt`), as an ISO instant — not `startedAt`. A run picked a few seconds late, or after the process was down, is still the 09:00 run, so an action that works out "the month before" from it gets the same answer either way. `null` for a run started by hand or by a trigger.
 
 `system.signal` is an `AbortSignal`, one per run, aborted when the run passes its time limit (job `timeoutMinutes`, else the host's, else 30), when the reaper writes it off, on `stop(occurrenceId)` and at shutdown. **Pass it to the driver** (`@xeplr/actions` actions do: `src.fetchStream({ signal })`) so the cancel reaches the database — workspace rule "No query runs that nobody needs". A stopped run is never retried, and its status says why it ended (`timedOut` / `interrupted`), not the driver's cancel error.
+
+`system.handOff({ by })` hands the run to work that finishes later — see [Runs handed to a workflow](#runs-handed-to-a-workflow).
 
 `system.onProgress({ rowsRead, batches })` writes the occurrence's `progress`, at most once every 2 seconds, only while it is `running`.
 
@@ -333,6 +356,7 @@ Knex migrations in `migrations/`, run against the jobs database:
 | `0012_jobs_system` | `system` (default `false`). |
 | `0013_jobs_hidden` | `hidden` (default `false`). |
 | `0014_jobs_history_pieces` | `historyFrom`, `pieceSize`. |
+| `0015_occurrence_hand_off` | `jobOccurrences.handOff` — a run [handed to a workflow](#runs-handed-to-a-workflow). |
 
 An app that embeds jobs passes `init({ migrate: true })` in the process that serves its API, and these run on start.
 
@@ -371,6 +395,7 @@ await jobs.keepSchedule(workflowId, null)    // removed: unpublished, switched o
 
 - **By id**: keeping it twice is keeping it once. The owner picks an id it can find again.
 - **A paused job stays paused.** Keeping it again changes the name, action, inputs, cron and zone, never `status`: somebody who paused it on the Jobs screen paused it.
+- **`incremental: 'period'`** makes it a `period` job: each run is handed the window since the last successful run. The workflow engine sets it for a schedule "since the last successful run", and hands each run off, so the window counts only when the workflow succeeds.
 - **A due run stays due.** `nextRunAt` is worked out again only when the cron or the zone changed.
 - **In the caller's tenant**, like `trigger()`. An id another company's job already has is refused. A job soft-deleted on the Jobs screen is made again on the next keep.
 - A cron or zone it cannot read, or a missing name or action, is refused with `err.code = 'SCHEDULE_INVALID'`.
@@ -413,6 +438,7 @@ await jobs.keepSchedule(workflowId, null)    // removed: unpublished, switched o
 | **Incremental windows** (`incrementalMode: 'period'`): the action's `inputs.window` gets `from = coveredTo`, `to = now` (half-open, `from <= x < to`), keeping the job's other window fields. `coveredTo` advances **only on success**, only if the reaper had not already written the run off, and **not** when the trigger supplied its own `window`. | A failed 10:00 run leaves coverage at 09:00 so the 11:00 run covers 09:00–11:00 by itself. No +1 second: on a half-open window it would open a gap. A caller's window is a backfill whose `to` is in the past. |
 | **Continue from what is loaded** (`incrementalMode: 'watermark'`): the window is `{ start: 'highest', reloadDays }` with the job's other window fields, and no dates. The action reads its own target's highest value. `coveredTo` is never moved. An unknown `incrementalMode` fails the run with a message. | Only the action can see its target. An action that does not know `start: 'highest'` must refuse it: running it with no dates would move everything. |
 | **History in pieces** (`period` with `pieceSize`): while `from` + one piece is before now, the run covers that piece alone; when it succeeds, a scheduled job is due again **at once**, so the history loads piece after piece, each its own run. Caught up, the window goes to now and the job is due on its schedule as usual. A failed piece leaves `coveredTo` where it was and is tried again at the next slot. No `historyFrom` and nothing covered: the run fails, saying so. | One run over 100 million rows outlives its time limit, is stopped, and — coverage moving only on success — the next run tries the same everything again, for ever. A piece small enough to finish always makes progress. |
+| **A run handed off counts only when it reports** (`system.handOff`, `finishHandedOff`): the run waits and the job stays locked until the workflow it started reports; success moves `coveredTo`, failure or silence past the time limit does not. | A job that starts a workflow used to end when the workflow STARTED, so its window counted as loaded before any row moved, and a workflow that then failed left that period skipped for good. |
 | **A range from outside always wins.** A trigger's `window` with `from` or `to` replaces the job's `start`/`reloadDays`, so a workflow asking for 1–15 October gets exactly that. | A range somebody asked for that is silently replaced by the job's own start is the worst way to be wrong. |
 | **Trigger overrides are shallow**: each top-level key in `inputs` replaces the job's key; `undefined` is ignored, `null` is kept. The job row is not changed. | Half-merging a `window` or a column mapping produces a shape nobody authored. |
 | `POST /jobs/run` takes overrides **per job id**. | The jobs share nothing; one shared object would land a window meant for one job on another with a same-named field. |
@@ -442,7 +468,7 @@ npm test
 JOBS_TEST_PG='{"host":"localhost","port":5432,"user":"postgres","password":"…"}' npm test
 ```
 
-`test/catalog.test.js` (no database): the catalog is exactly the routes the real router serves, each with a declared group. `test/triggerInputs.test.js` checks the input rule through the router. `test/keepSchedule.test.js` (real Postgres, two tenancy levels) checks keepSchedule — company, pause kept, due run kept, removal, another company's id refused — a system job (every company's, run by the scheduler with its `dueAt`, refused by every change route, Run now allowed), the time zone, a screen save moving `nextRunAt`, and `init({ migrate: true })`. `test/chains.test.js` runs on a real Postgres (a scratch database, created and dropped) and is skipped without `JOBS_TEST_PG`: every way a run ends reaches `onFinish` with its window and chain, cron runs included; a trigger fills only `window` and accepted inputs; a job cannot accept a connection; a callback URL receives the same envelope; `{run.*}` binds a run by hand (due = started, `manual`, its ids and name, window still handed over) and a cron run (the slot it is for, `cron`). `test/jobMaker.test.js` (real Postgres, through the router): a body naming another maker or `mtId1: '*'` is ignored on save and on patch; a job made by code keeps its given maker. `test/hiddenJobs.test.js` (real Postgres, through the router): keepSchedule makes a hidden job and switches it on and off; for a company admin every list, history and route leaves it out (404); Super Admin sees it and runs it; no route changes it. `test/stop.test.js` (real Postgres, skipped without `JOBS_TEST_PG`): a job sleeping in Postgres is gone from `pg_stat_activity` after its time limit (`timedOut`), after `stop()` (`interrupted`, not retried) and after `shutdownInFlight()`.
+`test/catalog.test.js` (no database): the catalog is exactly the routes the real router serves, each with a declared group. `test/triggerInputs.test.js` checks the input rule through the router. `test/keepSchedule.test.js` (real Postgres, two tenancy levels) checks keepSchedule — company, pause kept, due run kept, removal, another company's id refused — a system job (every company's, run by the scheduler with its `dueAt`, refused by every change route, Run now allowed), the time zone, a screen save moving `nextRunAt`, and `init({ migrate: true })`. `test/chains.test.js` runs on a real Postgres (a scratch database, created and dropped) and is skipped without `JOBS_TEST_PG`: every way a run ends reaches `onFinish` with its window and chain, cron runs included; a trigger fills only `window` and accepted inputs; a job cannot accept a connection; a callback URL receives the same envelope; `{run.*}` binds a run by hand (due = started, `manual`, its ids and name, window still handed over) and a cron run (the slot it is for, `cron`). `test/jobMaker.test.js` (real Postgres, through the router): a body naming another maker or `mtId1: '*'` is ignored on save and on patch; a job made by code keeps its given maker. `test/hiddenJobs.test.js` (real Postgres, through the router): keepSchedule makes a hidden job and switches it on and off; for a company admin every list, history and route leaves it out (404); Super Admin sees it and runs it; no route changes it. `test/handOff.test.js` (real Postgres): a handed-off run waits with the job locked and a reported success moves `coveredTo`; a reported failure leaves it and the next run gets the same start; work that reports before the action returns is closed once; hand off then fail is closed at once; no report within the time limit is timed out and a late report only annotates it; a cron run gets its next slot when handed off, and a piece makes it due again; `keepSchedule`'s `incremental`. `test/stop.test.js` (real Postgres, skipped without `JOBS_TEST_PG`): a job sleeping in Postgres is gone from `pg_stat_activity` after its time limit (`timedOut`), after `stop()` (`interrupted`, not retried) and after `shutdownInFlight()`.
 
 ## License
 

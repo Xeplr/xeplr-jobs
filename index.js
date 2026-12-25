@@ -348,6 +348,13 @@ module.exports = {
   // query is cancelled in the database; the occurrence ends 'interrupted'.
   // false when the run is not in this process.
   stop: function(occurrenceId) { return executor.stopRun(occurrenceId, 'stopped'); },
+  // Close a run its action handed off (`system.handOff()`, migrations/0015):
+  // whatever it started — a workflow — reports { status, output?, error? }.
+  // Success moves the job's coveredTo; the lock is released; the run is
+  // reported like any other. Any process with the jobs DB can call it.
+  finishHandedOff: function(occurrenceId, result) {
+    return executor.finishHandedOff(jobsDb.boundModels(), occurrenceId, result);
+  },
   // What every run receives — its window's start and end — and the binding
   // that fills `{window.from}` / `{window.to}` in a job's inputs.
   runContract: require('./lib/runContract'),
