@@ -58,6 +58,10 @@ class Job extends BaseModel {
         incrementalMode: { type: ['string', 'null'], enum: [null, 'period', 'watermark'] },
         // 'watermark' only: re-read the last N days as well. See migrations/0010.
         reloadDays: { type: ['integer', 'null'], minimum: 1 },
+        // 'period' only: where the history starts, and the size of the piece one
+        // run loads (lib/execute.js buildWindow). See migrations/0014.
+        historyFrom: { type: ['string', 'null'], maxLength: 40 },
+        pieceSize: { type: ['string', 'null'], enum: [null, 'hour', 'day', 'week', 'month'] },
         // Input keys a trigger (a chain, above all) may fill on this job, beyond
         // the router's overridableInputs. See migrations/0009.
         acceptsInputs: { type: ['array', 'null'], items: { type: 'string' } },
