@@ -123,6 +123,23 @@ test('keepSchedule refuses a cron or zone it cannot read, and a missing name or 
   });
 });
 
+test('keepSchedule sets a time limit when told, keeps it when left out, and refuses one that is not whole minutes', { skip: skip }, async function() {
+  await runWithMt(A, async function() {
+    var made = await jobs.keepSchedule('wfKeepT', { name: 'Long sync', actionName: 'keep-echo', cron: '0 6 * * *', timeoutMinutes: 360 });
+    assert.equal(made.timeoutMinutes, 360);
+    var kept = await jobs.keepSchedule('wfKeepT', { name: 'Long sync, renamed', actionName: 'keep-echo', cron: '0 6 * * *' });
+    assert.equal(kept.timeoutMinutes, 360, 'left out: unchanged');
+    var cleared = await jobs.keepSchedule('wfKeepT', { name: 'Long sync', actionName: 'keep-echo', cron: '0 6 * * *', timeoutMinutes: null });
+    assert.equal(cleared.timeoutMinutes, null, 'null: back to the host\'s');
+    var plain = await jobs.keepSchedule('wfKeepT2', { name: 'Plain', actionName: 'keep-echo', cron: '0 6 * * *' });
+    assert.equal(plain.timeoutMinutes, null, 'none given: the host\'s');
+    await assert.rejects(jobs.keepSchedule('wfKeepT', { name: 'x', actionName: 'keep-echo', cron: '0 6 * * *', timeoutMinutes: 0 }), /whole number of minutes/);
+    await assert.rejects(jobs.keepSchedule('wfKeepT', { name: 'x', actionName: 'keep-echo', cron: '0 6 * * *', timeoutMinutes: 2.5 }), /whole number of minutes/);
+    await jobs.keepSchedule('wfKeepT', null);
+    await jobs.keepSchedule('wfKeepT2', null);
+  });
+});
+
 test('another company cannot take over a job by its id', { skip: skip }, async function() {
   await assert.rejects(runWithMt(B, function() {
     return jobs.keepSchedule('wfKeep1', { name: 'Mine now', actionName: 'keep-echo', cron: '0 9 * * *' });
